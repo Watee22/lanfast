@@ -1,30 +1,38 @@
 #!/usr/bin/env python3
 """
-LanFast 纯网页 WebRTC 内网 P2P 版（纯 Python 3.8+ 标准库，零第三方依赖）
+LanFast 公网网页快传服务（WebRTC P2P 直连 + 服务器中转跨网传输，纯 Python 3.8+ 标准库，零第三方依赖）
 
 工作原理：
-  1. 任意两台设备（两台 iPhone / iPhone+Mac / iPhone+安卓 / 两台电脑）无需安装任何 App，
-     只要打开浏览器访问同一个网址即可各自获得一个 6 位数字验证码；
-  2. 一方输入对方的 6 位验证码后，本服务端仅负责转发约 5 KB 的 WebRTC 握手信令；
-  3. 握手完成后，两台设备通过 WebRTC DataChannel（原生 DTLS 端到端加密）在局域网内
-     点对点直连互传文字与大文件——完全不经过本服务器（0 服务器流量、0 存储、内网满速）。
+  1. 任意两台设备（iPhone / 安卓 / Meta Quest / Mac / Windows）无需安装任何 App，
+     打开浏览器访问同一个网址即可各自获得一个 6 位数字验证码（或扫码直连）；
+  2. 同局域网或可打洞网络下：默认优先走 WebRTC DataChannel（DTLS 端到端加密），
+     文件点对点直传、0 服务器流量、内网满速；
+  3. 脱离局域网（4G/5G、跨网、对称型 NAT、防火墙拦截 UDP）时：
+     支持自动降级或手动一键切换「服务器中转模式」，通过本服务器流式分片上传 + 支持 Range 断点续传的
+     HTTP 流式下载，跨公网稳定互传文字与大文件（临时缓存自动过期清理，不长期留存）。
 
 启动示例：
   python3 web_p2p.py --host 0.0.0.0 --port 53534
+  python3 web_p2p.py --host 0.0.0.0 --port 53534 --max-file-mb 2048 --relay-ttl 1800
   python3 web_p2p.py --host 0.0.0.0 --port 443 --cert fullchain.pem --key privkey.pem
   （或前面挂 Caddy / Nginx 反代自动签发 HTTPS 证书，iPhone Safari 完美兼容）
 """
 import argparse
+import atexit
 import hmac
 import json
 import logging
+import mimetypes
+import os
 import queue
 import secrets
+import shutil
 import ssl
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("lanfast-webp2p")
@@ -32,6 +40,9 @@ log = logging.getLogger("lanfast-webp2p")
 MAX_PIN_FAILS = 5
 PIN_LOCK_SECONDS = 30
 CLIENT_TIMEOUT = 65
+RELAY_CHUNK_SIZE = 4 * 1024 * 1024       # 单次分片上传 4 MB（友好穿透 Nginx / Cloudflare 限制）
+RELAY_IO_CHUNK = 256 * 1024              # 服务器流式读写块 256 KB
+UPLOAD_IDLE_TIMEOUT = 180                # 未完成上传闲置超时清理（秒）
 
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -39,7 +50,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<title>LanFast 网页 P2P 快传</title>
+<title>LanFast 公网快传（P2P + 中转）</title>
 <style>
   :root {
     --blue: #2563eb; --blue-dark: #1d4ed8; --bg: #f3f4f6; --card: #ffffff;
@@ -66,7 +77,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .lan-bar { margin-top: 10px; padding: 7px 10px; background: #fff; border-radius: 10px; border: 1px solid #dbeafe;
     font-size: 12px; color: #475569; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 
-  .add-bar { margin: 0 12px 10px; display: flex; gap: 8px; }
+  .add-bar { margin: 0 12px 6px; display: flex; gap: 8px; }
+  .mode-row { margin: 0 14px 10px; display: flex; align-items: center; gap: 6px; font-size: 12px; color: #475569; cursor: pointer; user-select: none; }
+  .mode-row input { width: 15px; height: 15px; accent-color: var(--blue); }
+  .topbar-sub.relay { color: #1d4ed8; }
+  .btn-mode { border-color: #93c5fd; background: #eff6ff; color: var(--blue); }
   .add-input { flex: 1; padding: 11px 14px; border: 1.5px solid #cbd5e1; border-radius: 12px; background: #fff;
     font-size: 18px; font-weight: 700; letter-spacing: 4px; text-align: center; outline: none;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
@@ -151,32 +166,36 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <!-- 首页：本机 6 位码 + 多好友对话列表 -->
   <div id="homeView">
     <div id="httpsWarn" class="warn-banner hidden">
-      当前为非 HTTPS 页面：iPhone Safari 可能限制 WebRTC 内网直连。建议在服务器配置 HTTPS 域名以获得最佳体验。
+      当前为非 HTTPS 页面：iPhone Safari 可能限制 WebRTC 内网直连，但仍可使用「服务器中转」跨网互传文件；建议配置 HTTPS 域名以获得最佳体验。
     </div>
     <div class="pin-card">
       <div class="pin-row">
         <div>
-          <div class="pin-lbl">本机 6 位验证码（告诉对方即可 P2P 加密直连）</div>
+          <div class="pin-lbl">本机 6 位验证码（同网 P2P 直连 · 跨网自动中转）</div>
           <div id="myPin" class="pin-val">--- ---</div>
         </div>
         <div class="pin-ops">
-          <button id="qrBtn" class="btn-lite">扫码直连</button>
+          <button id="qrBtn" class="btn-lite">扫码连接</button>
           <button id="copyPinBtn" class="btn-lite">复制</button>
           <button id="refreshPinBtn" class="btn-lite">刷新</button>
         </div>
       </div>
       <div class="lan-bar">
-        <span id="sigStatus">正在连接信令服务…</span>
+        <span id="sigStatus">正在连接服务…</span>
         <span id="lanCount">同内网：-</span>
       </div>
     </div>
 
     <div class="add-bar">
       <input id="peerPinInput" class="add-input" type="tel" inputmode="numeric" maxlength="6" placeholder="输入对方6位码">
-      <button id="connectBtn" class="add-btn">直连加好友</button>
+      <button id="connectBtn" class="add-btn">连接好友</button>
     </div>
+    <label id="relayOptWrap" class="mode-row">
+      <input id="preferRelayChk" type="checkbox">
+      <span>脱离局域网：直接走服务器中转（跨网免等待 P2P 握手）</span>
+    </label>
 
-    <div class="sec-title">已连接的 P2P 好友（每个好友独立对话窗口）</div>
+    <div class="sec-title">已连接的好友（每个好友独立对话窗口）</div>
     <div id="friendList"></div>
 
     <div class="footer">
@@ -191,8 +210,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button id="backBtn" class="btn-sm">← 好友</button>
       <div class="topbar-mid">
         <div id="chatTitle" class="topbar-title">-</div>
-        <div id="chatSub" class="topbar-sub">🔒 WebRTC P2P 端到端加密直连（0 服务器流量）</div>
+        <div id="chatSub" class="topbar-sub">正在建立连接…</div>
       </div>
+      <button id="modeBtn" class="btn-sm btn-mode">切中转</button>
       <button id="clearBtn" class="btn-sm">清空</button>
       <button id="discBtn" class="btn-sm">断开</button>
     </div>
@@ -234,10 +254,11 @@ const RTC_CFG = {
   ]
 };
 
-let me = { id: "", secret: "", pin: "", name: "" };
+let me = { id: "", secret: "", pin: "", name: "", relayEnabled: true, maxFileMb: 1024, relayChunkSize: 4 * 1024 * 1024, relayTtl: 1800 };
 let es = null;
-let peers = new Map(); // connId -> { connId, peerId, name, pc, dc, ready, msgs:[], unread:0, recv:null, route:"" }
+let peers = new Map(); // connId -> { connId, peerId, name, pc, dc, mode, p2pReady, ready, offline, msgs:[], unread:0, recv:null, route:"", fallbackTimer:null }
 let activeConnId = null;
+const HAS_WEBRTC = typeof RTCPeerConnection !== "undefined";
 
 function guessName() {
   const ua = navigator.userAgent || "";
@@ -280,6 +301,14 @@ async function copyText(s) {
   } catch (e) { toast("请长按手动复制"); }
 }
 
+function bytesToB64(u8) {
+  let bin = "";
+  for (let i = 0; i < u8.length; i += 8192) {
+    bin += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+  }
+  return btoa(bin);
+}
+
 async function saveBlobInAndroid(blob, fileName) {
   const CH = 192 * 1024; // 192 KiB -> ~256 KiB Base64，安全避开 Android Binder 单次限制
   const id = window.AndroidApp.beginSave(fileName || "file");
@@ -288,11 +317,7 @@ async function saveBlobInAndroid(blob, fileName) {
     let off = 0;
     while (off < blob.size) {
       const buf = new Uint8Array(await blob.slice(off, off + CH).arrayBuffer());
-      let bin = "";
-      for (let i = 0; i < buf.length; i += 8192) {
-        bin += String.fromCharCode.apply(null, buf.subarray(i, i + 8192));
-      }
-      if (!window.AndroidApp.appendSave(id, btoa(bin))) throw new Error("写入失败");
+      if (!window.AndroidApp.appendSave(id, bytesToB64(buf))) throw new Error("写入失败");
       off += buf.length;
     }
     const saved = window.AndroidApp.finishSave(id);
@@ -302,6 +327,109 @@ async function saveBlobInAndroid(blob, fileName) {
     toast("保存失败：" + e.message);
   }
 }
+
+async function saveUrlInAndroid(url, fileName, totalSize) {
+  const CH = 192 * 1024;
+  let id = "";
+  try {
+    setStatus("正在下载 " + fileName + "…", 0);
+    const r = await fetch(url);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    if (!r.body || !r.body.getReader) {
+      await saveBlobInAndroid(await r.blob(), fileName);
+      setStatus("就绪", -1);
+      return;
+    }
+    id = window.AndroidApp.beginSave(fileName || "file");
+    if (!id) throw new Error("无法创建本地文件");
+    const reader = r.body.getReader();
+    const total = Number(r.headers.get("Content-Length") || totalSize || 0);
+    const acc = new Uint8Array(CH);
+    let accLen = 0, got = 0, lastUi = 0;
+    const t0 = Date.now();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      let pos = 0;
+      while (pos < value.byteLength) {
+        const take = Math.min(CH - accLen, value.byteLength - pos);
+        acc.set(value.subarray(pos, pos + take), accLen);
+        accLen += take;
+        pos += take;
+        if (accLen === CH) {
+          if (!window.AndroidApp.appendSave(id, bytesToB64(acc))) throw new Error("写入失败");
+          accLen = 0;
+        }
+      }
+      got += value.byteLength;
+      const now = Date.now();
+      if (now - lastUi > 120) {
+        lastUi = now;
+        const pct = total > 0 ? Math.round(got * 100 / total) : 50;
+        const spd = got / Math.max((now - t0) / 1000, 0.05);
+        setStatus(`下载 ${fileName}  ${human(got)}${total ? "/" + human(total) : ""}  ${human(spd)}/s`, pct);
+      }
+    }
+    if (accLen > 0) {
+      if (!window.AndroidApp.appendSave(id, bytesToB64(acc.subarray(0, accLen)))) throw new Error("写入失败");
+    }
+    const saved = window.AndroidApp.finishSave(id);
+    id = "";
+    toast(saved ? ("已保存：" + saved) : "保存失败");
+    setStatus(saved ? ("已保存：" + saved) : "保存失败", saved ? 100 : -1);
+    setTimeout(() => setStatus("就绪", -1), 1500);
+  } catch (e) {
+    if (id) window.AndroidApp.abortSave(id);
+    setStatus("下载失败：" + e.message, -1);
+    toast("下载失败：" + e.message);
+  }
+}
+
+async function compatDownload(url, fileName) {
+  try {
+    setStatus("正在兼容模式下载 " + fileName + "…", 0);
+    const r = await fetch(url);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const total = Number(r.headers.get("Content-Length") || 0);
+    let blob;
+    if (r.body && r.body.getReader) {
+      const reader = r.body.getReader();
+      const chunks = [];
+      let got = 0, lastUi = 0;
+      const t0 = Date.now();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        got += value.byteLength;
+        const now = Date.now();
+        if (now - lastUi > 120) {
+          lastUi = now;
+          const pct = total > 0 ? Math.round(got * 100 / total) : 50;
+          const spd = got / Math.max((now - t0) / 1000, 0.05);
+          setStatus(`兼容下载 ${fileName}  ${human(got)}${total ? "/" + human(total) : ""}  ${human(spd)}/s`, pct);
+        }
+      }
+      blob = new Blob(chunks, { type: r.headers.get("Content-Type") || "application/octet-stream" });
+    } else {
+      blob = await r.blob();
+    }
+    const burl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = burl;
+    a.download = fileName || "file";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(burl), 60000);
+    setStatus("已触发保存：" + fileName, 100);
+    setTimeout(() => setStatus("就绪", -1), 1500);
+  } catch (e) {
+    setStatus("兼容下载失败：" + e.message, -1);
+    toast("兼容下载失败：" + e.message);
+  }
+}
+
 function setStatus(s, pct = -1) {
   $("statusText").textContent = s;
   if (pct < 0) $("progWrap").classList.add("hidden");
@@ -322,21 +450,36 @@ async function boot() {
   if (!window.isSecureContext && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
     $("httpsWarn").classList.remove("hidden");
   }
-  if (typeof RTCPeerConnection === "undefined") {
-    $("sigStatus").textContent = "当前浏览器不支持 WebRTC";
-    return;
-  }
   me.name = localStorage.getItem("lf_p2p_name") || guessName();
   $("myNameLabel").textContent = "本机：" + me.name;
   const reg = await api("/api/register", { name: me.name });
   me.id = reg.id; me.secret = reg.secret; me.pin = reg.pin;
+  me.relayEnabled = reg.relayEnabled !== false;
+  me.maxFileMb = Number(reg.maxFileMb || 0);
+  me.relayChunkSize = Number(reg.relayChunkSize || 4 * 1024 * 1024);
+  me.relayTtl = Number(reg.relayTtl || 1800);
+  if (!me.relayEnabled) {
+    $("relayOptWrap").classList.add("hidden");
+    $("modeBtn").classList.add("hidden");
+    if (!HAS_WEBRTC) {
+      $("sigStatus").textContent = "当前浏览器不支持 WebRTC，且服务端未开启中转";
+      return;
+    }
+  } else if (!HAS_WEBRTC) {
+    $("preferRelayChk").checked = true;
+    $("preferRelayChk").disabled = true;
+  } else if (localStorage.getItem("lf_prefer_relay") === "1") {
+    $("preferRelayChk").checked = true;
+  }
   $("myPin").textContent = fmtPin(me.pin);
   $("lanCount").textContent = "同内网在线：" + reg.lanOnline + " 台";
   renderFriends();
   openEventStream();
-  // 支持扫码一键触发 WebRTC P2P 直连：#pair=123456
-  const pm = (location.hash || "").match(/pair=(\d{6})/);
+  // 支持扫码一键触发连接：#pair=123456（可选 &mode=relay）
+  const hash = location.hash || "";
+  const pm = hash.match(/pair=(\d{6})/);
   if (pm) {
+    if (/mode=relay/i.test(hash) && me.relayEnabled) $("preferRelayChk").checked = true;
     try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
     $("peerPinInput").value = pm[1];
     setTimeout(() => $("connectBtn").click(), 250);
@@ -452,44 +595,126 @@ function drawQrCanvas(canvas, text) {
   for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (m[r][c]) ctx.fillRect((c + q) * cell, (r + q) * cell, cell, cell);
 }
 
+function relayDownloadUrl(fileId, fileName) {
+  const baseName = (fileName || "file").split(/[\\/]/).pop() || "file";
+  return `/api/relay/download/${encodeURIComponent(fileId)}/${encodeURIComponent(baseName)}?id=${encodeURIComponent(me.id)}&secret=${encodeURIComponent(me.secret)}`;
+}
+
 function openEventStream() {
   if (es) es.close();
   es = new EventSource(`/api/events?id=${encodeURIComponent(me.id)}&secret=${encodeURIComponent(me.secret)}`);
-  es.onopen = () => { $("sigStatus").textContent = "● 信令就绪（仅牵线，文件直传不耗流量）"; };
-  es.onerror = () => { $("sigStatus").textContent = "○ 信令波动，重连中…"; };
+  es.onopen = () => {
+    $("sigStatus").textContent = me.relayEnabled
+      ? "● 服务就绪（同网 P2P 直连 · 跨网支持服务器中转）"
+      : "● 信令就绪（仅牵线，文件直传不耗流量）";
+  };
+  es.onerror = () => { $("sigStatus").textContent = "○ 连接波动，重连中…"; };
   es.onmessage = async ev => {
     let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
     if (m.type === "lan_count") {
       $("lanCount").textContent = "同内网在线：" + m.count + " 台";
     } else if (m.type === "incoming_pair") {
-      toast(`${m.fromName} 正在与你建立 P2P 加密直连…`);
-      createPeer(m.connId, m.fromId, m.fromName, false);
+      const preferRelay = !!m.preferRelay;
+      toast(`${m.fromName} 已与你配对（${preferRelay ? "服务器中转" : "P2P 直连"}）`);
+      const p = createPeer(m.connId, m.fromId, m.fromName, false, preferRelay);
+      if (preferRelay && !activeConnId) openChat(p.connId);
     } else if (m.type === "signal") {
       await handleSignal(m);
+    } else if (m.type === "relay_mode") {
+      const p = peers.get(m.connId);
+      if (!p || p.offline) return;
+      if (m.mode === "relay") {
+        switchMode(p, "relay", false, `${p.name} 已切换为服务器中转模式`);
+      } else if (m.mode === "p2p" && HAS_WEBRTC) {
+        switchMode(p, "p2p", false, `${p.name} 请求切换为 P2P 直连`);
+      }
+    } else if (m.type === "relay_text") {
+      const p = peers.get(m.connId);
+      if (!p) return;
+      if (p.mode !== "relay") switchMode(p, "relay", false);
+      pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "in", kind: "text", text: m.text, via: "中转", time: nowStr() });
+      if (activeConnId === p.connId) setStatus("收到来自 " + p.name + " 的中转文字");
+    } else if (m.type === "relay_file") {
+      const p = peers.get(m.connId);
+      if (!p) return;
+      if (p.mode !== "relay") switchMode(p, "relay", false);
+      const url = relayDownloadUrl(m.fileId, m.fileName);
+      pushMsg(p, {
+        id: Math.random().toString(36).slice(2), dir: "in", kind: "file",
+        fileName: m.fileName, size: m.size, url, isImg: !!m.isImage,
+        relayFileId: m.fileId, via: "中转", time: nowStr()
+      });
+      if (activeConnId === p.connId) setStatus(`收到中转文件：${m.fileName}（${human(m.size)}）`);
+    } else if (m.type === "peer_offline") {
+      const p = peers.get(m.connId);
+      if (!p) return;
+      p.offline = true;
+      p.ready = false;
+      p.p2pReady = false;
+      if (p.fallbackTimer) { clearTimeout(p.fallbackTimer); p.fallbackTimer = null; }
+      try { if (p.pc) p.pc.close(); } catch (e) {}
+      p.route = "✕ 对方已离线或断开连接";
+      if (activeConnId === p.connId) syncChatHeader(p);
+      renderFriends();
     }
   };
 }
 
-// ---------------------------------------------------------------- WebRTC P2P
-function createPeer(connId, peerId, name, initiator) {
+// ---------------------------------------------------------------- WebRTC P2P + 跨网服务器中转
+function syncChatHeader(p) {
+  if (!p || activeConnId !== p.connId) return;
+  const sub = $("chatSub");
+  sub.textContent = p.route;
+  sub.classList.toggle("relay", p.mode === "relay" && !p.offline);
+  const mb = $("modeBtn");
+  if (!me.relayEnabled || p.offline) {
+    mb.classList.add("hidden");
+  } else {
+    mb.classList.remove("hidden");
+    mb.textContent = p.mode === "relay" ? "切直连" : "切中转";
+  }
+}
+
+function startWebRtc(p, initiator) {
+  if (!HAS_WEBRTC || p.offline) return;
+  try { if (p.pc) p.pc.close(); } catch (e) {}
+  p.p2pReady = false;
+  p.dc = null;
   const pc = new RTCPeerConnection(RTC_CFG);
-  const p = { connId, peerId, name, pc, dc: null, ready: false, msgs: [], unread: 0, recv: null, route: "正在建立 P2P…" };
-  peers.set(connId, p);
+  p.pc = pc;
 
   pc.onicecandidate = e => {
     if (e.candidate) {
-      api("/api/signal", { to: peerId, connId, data: { kind: "ice", candidate: e.candidate } }).catch(() => {});
+      api("/api/signal", { to: p.peerId, connId: p.connId, data: { kind: "ice", candidate: e.candidate } }).catch(() => {});
     }
   };
   pc.onconnectionstatechange = () => {
+    if (p.pc !== pc) return;
     const st = pc.connectionState;
     if (st === "connected") {
       inspectRoute(p);
-    } else if (st === "failed" || st === "disconnected" || st === "closed") {
-      p.ready = false;
-      p.route = "连接已断开";
-      if (activeConnId === connId) $("chatSub").textContent = "✕ P2P 连接已断开，请重新输入验证码连接";
-      renderFriends();
+    } else if (st === "failed") {
+      p.p2pReady = false;
+      if (me.relayEnabled && !p.offline) {
+        if (p.mode !== "relay") switchMode(p, "relay", true, "P2P 无法直连，已自动切换服务器中转");
+      } else {
+        p.ready = false;
+        p.route = "✕ P2P 连接失败，请重试";
+        syncChatHeader(p);
+        renderFriends();
+      }
+    } else if (st === "disconnected" || st === "closed") {
+      p.p2pReady = false;
+      if (p.mode === "p2p" && !p.offline) {
+        if (me.relayEnabled) {
+          switchMode(p, "relay", true, "P2P 通道中断，已切换服务器中转");
+        } else {
+          p.ready = false;
+          p.route = "✕ P2P 连接已断开";
+          syncChatHeader(p);
+          renderFriends();
+        }
+      }
     }
   };
 
@@ -497,10 +722,81 @@ function createPeer(connId, peerId, name, initiator) {
     const dc = pc.createDataChannel("lanfast", { ordered: true });
     bindDataChannel(p, dc);
     pc.createOffer().then(o => pc.setLocalDescription(o)).then(() => {
-      return api("/api/signal", { to: peerId, connId, data: { kind: "offer", sdp: pc.localDescription } });
-    }).catch(err => toast("握手失败：" + err.message));
+      return api("/api/signal", { to: p.peerId, connId: p.connId, data: { kind: "offer", sdp: pc.localDescription } });
+    }).catch(() => {
+      if (me.relayEnabled && !p.offline && p.mode !== "relay") {
+        switchMode(p, "relay", true, "P2P 握手失败，已切换服务器中转");
+      }
+    });
   } else {
     pc.ondatachannel = e => bindDataChannel(p, e.channel);
+  }
+}
+
+function switchMode(p, targetMode, notifyPeer, customToast) {
+  if (!p || p.offline) return;
+  if (p.fallbackTimer) { clearTimeout(p.fallbackTimer); p.fallbackTimer = null; }
+  if (targetMode === "relay") {
+    if (!me.relayEnabled) { toast("服务端未开启中转模式"); return; }
+    p.mode = "relay";
+    p.ready = true;
+    const lim = me.maxFileMb > 0 ? `单文件 ≤ ${me.maxFileMb}MB` : "不限大小";
+    p.route = `☁️ 服务器中转模式（跨网传输 · ${lim} · 自动清理）`;
+    if (notifyPeer) api("/api/relay/mode", { to: p.peerId, connId: p.connId, mode: "relay" }).catch(() => {});
+    if (customToast) toast(customToast);
+    syncChatHeader(p);
+    renderFriends();
+    if (!activeConnId) openChat(p.connId);
+  } else if (targetMode === "p2p") {
+    if (!HAS_WEBRTC) { toast("当前浏览器不支持 WebRTC，仅支持服务器中转"); return; }
+    p.mode = "p2p";
+    if (notifyPeer) api("/api/relay/mode", { to: p.peerId, connId: p.connId, mode: "p2p" }).catch(() => {});
+    if (p.p2pReady && p.dc && p.dc.readyState === "open") {
+      p.ready = true;
+      p.route = "🔒 WebRTC P2P 端到端加密直连（0 服务器流量）";
+      inspectRoute(p);
+      if (customToast) toast(customToast);
+    } else {
+      p.ready = false;
+      p.route = "正在尝试建立 WebRTC P2P 直连…";
+      if (notifyPeer) startWebRtc(p, true);
+      else if (!p.pc) startWebRtc(p, false);
+      if (customToast) toast(customToast);
+      if (me.relayEnabled) {
+        p.fallbackTimer = setTimeout(() => {
+          if (!p.offline && p.mode === "p2p" && !p.p2pReady) {
+            switchMode(p, "relay", true, "P2P 未直连（可能不在同一内网），已自动切换服务器中转");
+          }
+        }, 6000);
+      }
+    }
+    syncChatHeader(p);
+    renderFriends();
+  }
+}
+
+function createPeer(connId, peerId, name, initiator, preferRelay = false) {
+  const startRelay = (preferRelay || !HAS_WEBRTC) && me.relayEnabled;
+  const p = {
+    connId, peerId, name, pc: null, dc: null,
+    mode: startRelay ? "relay" : "p2p",
+    p2pReady: false, ready: startRelay, offline: false,
+    msgs: [], unread: 0, recv: null, fallbackTimer: null,
+    route: startRelay
+      ? `☁️ 服务器中转模式（跨网传输${me.maxFileMb > 0 ? " · 单文件 ≤ " + me.maxFileMb + "MB" : ""} · 自动清理）`
+      : "正在建立 P2P 直连…"
+  };
+  peers.set(connId, p);
+
+  if (!startRelay) {
+    startWebRtc(p, initiator);
+    if (me.relayEnabled && initiator) {
+      p.fallbackTimer = setTimeout(() => {
+        if (!p.offline && p.mode === "p2p" && !p.p2pReady) {
+          switchMode(p, "relay", true, "P2P 未直连（可能不在同一内网），已自动切换服务器中转");
+        }
+      }, 6000);
+    }
   }
   renderFriends();
   return p;
@@ -568,8 +864,10 @@ async function inspectRoute(p) {
     } else if (localType) {
       routeLabel = `P2P 直连 (${localType})`;
     }
-    p.route = `🔒 ${sasTag}${routeLabel}`;
-    if (activeConnId === p.connId) $("chatSub").textContent = p.route;
+    if (p.mode === "p2p" && !p.offline) {
+      p.route = `🔒 ${sasTag}${routeLabel}`;
+      syncChatHeader(p);
+    }
   } catch (e) {}
 }
 
@@ -586,37 +884,52 @@ function bindDataChannel(p, dc) {
   dc.binaryType = "arraybuffer";
   dc.bufferedAmountLowThreshold = LOW_WATER;
   dc.onopen = () => {
-    p.ready = true;
-    p.route = "🔒 WebRTC P2P 端到端加密直连（0 服务器流量）";
-    inspectRoute(p);
-    setTimeout(() => { if (p.ready) inspectRoute(p); }, 1200);
-    toast("🔒 已与 " + p.name + " 建立 P2P 直连！");
-    renderFriends();
-    if (!activeConnId) openChat(p.connId);
-    else if (activeConnId === p.connId) $("chatSub").textContent = p.route;
+    p.p2pReady = true;
+    if (p.fallbackTimer) { clearTimeout(p.fallbackTimer); p.fallbackTimer = null; }
+    if (p.mode === "p2p") {
+      p.ready = true;
+      p.route = "🔒 WebRTC P2P 端到端加密直连（0 服务器流量）";
+      inspectRoute(p);
+      setTimeout(() => { if (p.p2pReady && p.mode === "p2p") inspectRoute(p); }, 1200);
+      toast("🔒 已与 " + p.name + " 建立 P2P 直连！");
+      renderFriends();
+      if (!activeConnId) openChat(p.connId);
+      else syncChatHeader(p);
+    } else {
+      toast("🔒 P2P 直连已打通，可点顶栏「切直连」切换零流量模式");
+    }
   };
   dc.onclose = () => {
-    p.ready = false;
-    if (activeConnId === p.connId) $("chatSub").textContent = "✕ 对方已断开连接";
-    renderFriends();
+    p.p2pReady = false;
+    if (p.mode === "p2p" && !p.offline) {
+      if (me.relayEnabled) {
+        switchMode(p, "relay", true, "P2P 已断开，已自动切换服务器中转");
+      } else {
+        p.ready = false;
+        p.route = "✕ 对方已断开连接";
+        syncChatHeader(p);
+        renderFriends();
+      }
+    }
   };
   dc.onmessage = e => onDataMessage(p, e.data);
 }
 
 async function handleSignal(m) {
   const p = peers.get(m.connId);
-  if (!p) return;
+  if (!p || p.offline) return;
   const d = m.data;
   try {
     if (d.kind === "offer") {
+      if (!p.pc || p.pc.signalingState === "closed") startWebRtc(p, false);
       await p.pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
       const ans = await p.pc.createAnswer();
       await p.pc.setLocalDescription(ans);
       await api("/api/signal", { to: p.peerId, connId: p.connId, data: { kind: "answer", sdp: p.pc.localDescription } });
     } else if (d.kind === "answer") {
-      await p.pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
+      if (p.pc) await p.pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
     } else if (d.kind === "ice" && d.candidate) {
-      await p.pc.addIceCandidate(new RTCIceCandidate(d.candidate));
+      if (p.pc) await p.pc.addIceCandidate(new RTCIceCandidate(d.candidate));
     }
   } catch (e) {}
 }
@@ -626,7 +939,7 @@ function onDataMessage(p, data) {
   if (typeof data === "string") {
     let m; try { m = JSON.parse(data); } catch (e) { return; }
     if (m.type === "text") {
-      pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "in", kind: "text", text: m.text, time: nowStr() });
+      pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "in", kind: "text", text: m.text, via: "P2P", time: nowStr() });
       if (activeConnId === p.connId) setStatus("收到来自 " + p.name + " 的加密文字");
     } else if (m.type === "file_meta") {
       p.recv = { name: m.name, size: m.size, mime: m.mime || "application/octet-stream", chunks: [], got: 0, t0: Date.now(), lastUi: 0 };
@@ -636,7 +949,7 @@ function onDataMessage(p, data) {
       const blob = new Blob(r.chunks, { type: r.mime });
       const url = URL.createObjectURL(blob);
       const isImg = /^image\//i.test(r.mime) || /\.(png|jpe?g|gif|webp|bmp)$/i.test(r.name);
-      pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "in", kind: "file", fileName: r.name, size: r.size, url, blob, isImg, time: nowStr() });
+      pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "in", kind: "file", fileName: r.name, size: r.size, url, blob, isImg, via: "P2P", time: nowStr() });
       if (activeConnId === p.connId) {
         const secs = Math.max((Date.now() - r.t0) / 1000, 0.05);
         setStatus(`已接收 ${r.name}（${human(r.size)}，均速 ${human(r.size / secs)}/s）`, 100);
@@ -659,17 +972,111 @@ function onDataMessage(p, data) {
   }
 }
 
-// ---------------------------------------------------------------- 发送文字 / 流控发送大文件
-function sendText() {
+// ---------------------------------------------------------------- 发送文字 / P2P 或 中转发送大文件
+async function sendText() {
   const p = peers.get(activeConnId);
-  if (!p || !p.ready || !p.dc) { toast("连接尚未就绪或已断开"); return; }
+  if (!p || p.offline) { toast("对方已离线，请重新输入验证码连接"); return; }
   const el = $("textInput");
   const text = el.value;
   if (!text.trim()) return;
+  // 若 P2P 尚未就绪但服务端支持中转，直接自动切换中转立即发出
+  if (p.mode === "p2p" && (!p.p2pReady || !p.dc || p.dc.readyState !== "open")) {
+    if (me.relayEnabled) switchMode(p, "relay", true, "P2P 尚未就绪，已切换服务器中转发送");
+    else { toast("连接尚未就绪或已断开"); return; }
+  }
   el.value = ""; el.style.height = "auto";
-  p.dc.send(JSON.stringify({ type: "text", text }));
-  pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "out", kind: "text", text, time: nowStr() });
-  setStatus("已通过 P2P 直连发送");
+  if (p.mode === "relay") {
+    try {
+      const r = await api("/api/relay/text", { to: p.peerId, connId: p.connId, text });
+      if (!r.ok) {
+        pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "err", kind: "text", text: "发送失败：" + (r.error || "未知错误"), time: nowStr() });
+        return;
+      }
+      pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "out", kind: "text", text, via: "中转", time: nowStr() });
+      setStatus("已通过服务器中转发送");
+    } catch (e) {
+      pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "err", kind: "text", text: "发送失败：" + e.message, time: nowStr() });
+    }
+  } else {
+    p.dc.send(JSON.stringify({ type: "text", text }));
+    pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "out", kind: "text", text, via: "P2P", time: nowStr() });
+    setStatus("已通过 P2P 直连发送");
+  }
+}
+
+function uploadRelayChunk(uploadId, offset, blobSlice, onProg) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const q = `id=${encodeURIComponent(me.id)}&secret=${encodeURIComponent(me.secret)}&uploadId=${encodeURIComponent(uploadId)}&offset=${offset}`;
+    xhr.open("POST", "/api/relay/upload/chunk?" + q);
+    xhr.upload.onprogress = e => { if (e.lengthComputable && onProg) onProg(e.loaded); };
+    xhr.onload = () => {
+      try {
+        const d = JSON.parse(xhr.responseText);
+        if (xhr.status === 200 && d.ok) resolve(d);
+        else reject(new Error(d.error || ("HTTP " + xhr.status)));
+      } catch (e) { reject(new Error("服务器响应异常（HTTP " + xhr.status + "）")); }
+    };
+    xhr.onerror = () => reject(new Error("网络中断"));
+    xhr.send(blobSlice);
+  });
+}
+
+async function sendFilesRelay(p, arr) {
+  for (let i = 0; i < arr.length; i++) {
+    const f = arr[i];
+    const t0 = Date.now();
+    let uploadId = "";
+    try {
+      if (me.maxFileMb > 0 && f.size > me.maxFileMb * 1024 * 1024) {
+        throw new Error(`单文件超过服务器中转上限（最大 ${me.maxFileMb} MB）`);
+      }
+      setStatus(`中转准备 [${i+1}/${arr.length}] ${f.name}…`, 0);
+      const init = await api("/api/relay/upload/init", {
+        to: p.peerId, connId: p.connId,
+        name: f.name || "file", size: f.size, mime: f.type || "application/octet-stream"
+      });
+      if (!init.ok) throw new Error(init.error || "初始化中转失败");
+      uploadId = init.uploadId;
+      const chunkSz = Number(init.chunkSize || me.relayChunkSize || 4 * 1024 * 1024);
+      let offset = 0, lastUi = 0;
+      while (offset < f.size) {
+        const end = Math.min(f.size, offset + chunkSz);
+        const slice = f.slice(offset, end);
+        const baseOff = offset;
+        await uploadRelayChunk(uploadId, baseOff, slice, loaded => {
+          const now = Date.now();
+          if (now - lastUi > 120) {
+            lastUi = now;
+            const sent = Math.min(f.size, baseOff + loaded);
+            const pct = Math.round(sent * 100 / Math.max(f.size, 1));
+            const spd = sent / Math.max((now - t0) / 1000, 0.05);
+            setStatus(`中转上传 [${i+1}/${arr.length}] ${f.name}  ${human(sent)}/${human(f.size)}  ${human(spd)}/s`, pct);
+          }
+        });
+        offset = end;
+        const now = Date.now();
+        const pct = Math.round(offset * 100 / Math.max(f.size, 1));
+        const spd = offset / Math.max((now - t0) / 1000, 0.05);
+        setStatus(`中转上传 [${i+1}/${arr.length}] ${f.name}  ${human(offset)}/${human(f.size)}  ${human(spd)}/s`, pct);
+      }
+      const fin = await api("/api/relay/upload/finish", { uploadId });
+      if (!fin.ok) throw new Error(fin.error || "完成中转失败");
+      uploadId = "";
+      pushMsg(p, {
+        id: Math.random().toString(36).slice(2), dir: "out", kind: "file",
+        fileName: f.name, size: f.size, relayFileId: fin.fileId, via: "中转", time: nowStr()
+      });
+      const secs = Math.max((Date.now() - t0) / 1000, 0.05);
+      setStatus(`已通过中转发送 ${f.name}，平均 ${human(f.size / secs)}/s`, 100);
+    } catch (e) {
+      if (uploadId) api("/api/relay/upload/abort", { uploadId }).catch(() => {});
+      pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "err", kind: "text", text: `中转发送 ${f.name} 失败：${e.message}`, time: nowStr() });
+      setStatus("发送失败：" + e.message, -1);
+      break;
+    }
+  }
+  setTimeout(() => setStatus("就绪", -1), 1500);
 }
 
 function waitBufferLow(dc) {
@@ -697,8 +1104,17 @@ function waitBufferLow(dc) {
 
 async function sendFiles(files) {
   const p = peers.get(activeConnId);
-  if (!p || !p.ready || !p.dc) { toast("连接尚未就绪或已断开"); return; }
+  if (!p || p.offline) { toast("对方已离线，请重新输入验证码连接"); return; }
   const arr = Array.from(files || []);
+  if (!arr.length) return;
+  if (p.mode === "p2p" && (!p.p2pReady || !p.dc || p.dc.readyState !== "open")) {
+    if (me.relayEnabled) switchMode(p, "relay", true, "P2P 尚未就绪，已切换服务器中转发送");
+    else { toast("连接尚未就绪或已断开"); return; }
+  }
+  if (p.mode === "relay") {
+    await sendFilesRelay(p, arr);
+    return;
+  }
   const chunkSize = getChunkSize(p.pc);
   for (let i = 0; i < arr.length; i++) {
     const f = arr[i];
@@ -730,7 +1146,7 @@ async function sendFiles(files) {
       }
       if (p.dc.bufferedAmount > HIGH_WATER) await waitBufferLow(p.dc);
       p.dc.send(JSON.stringify({ type: "file_end" }));
-      pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "out", kind: "file", fileName: f.name, size: f.size, time: nowStr() });
+      pushMsg(p, { id: Math.random().toString(36).slice(2), dir: "out", kind: "file", fileName: f.name, size: f.size, via: "P2P", time: nowStr() });
       const secs = Math.max((Date.now() - t0) / 1000, 0.05);
       setStatus(`已发送 ${f.name}，平均 ${human(f.size / secs)}/s`, 100);
     } catch (e) {
@@ -758,7 +1174,7 @@ function renderFriends() {
   box.innerHTML = "";
   const list = Array.from(peers.values());
   if (!list.length) {
-    box.innerHTML = `<div class="empty">还没有连接的 P2P 好友<br><br>让另一台设备（iPhone / 安卓 / 电脑）也打开这个网页，<br>在上方输入对方的 6 位验证码即可零流量内网直连！</div>`;
+    box.innerHTML = `<div class="empty">还没有连接的好友<br><br>让另一台设备（iPhone / 安卓 / Quest / 电脑）也打开这个网页，<br>输入对方 6 位验证码即可连接（同网走 P2P 满速直连，跨网可自动走服务器中转）！</div>`;
     return;
   }
   for (const p of list) {
@@ -768,13 +1184,14 @@ function renderFriends() {
     const left = document.createElement("div");
     const nm = document.createElement("div");
     nm.className = "friend-name";
-    nm.textContent = (p.ready ? "🟢 " : "🟡 ") + p.name;
+    const dot = p.offline ? "⚪ " : (p.mode === "relay" ? "🔵 " : (p.ready ? "🟢 " : "🟡 "));
+    nm.textContent = dot + p.name;
     const prev = document.createElement("div");
     prev.className = "friend-preview";
     const last = p.msgs[p.msgs.length - 1];
     prev.textContent = last
       ? ((last.dir === "in" ? "对方：" : "我：") + (last.kind === "file" ? "📄 " + last.fileName : last.text))
-      : (p.ready ? "P2P 直连已就绪，点击进入对话" : "正在建立 P2P 直连…");
+      : (p.offline ? "对方已离线" : (p.mode === "relay" ? "☁️ 服务器中转已就绪，点击互传文件" : (p.ready ? "🔒 P2P 直连已就绪，点击进入对话" : "正在建立连接…")));
     left.appendChild(nm); left.appendChild(prev);
     item.appendChild(left);
     if (p.unread > 0) {
@@ -793,7 +1210,7 @@ function openChat(connId) {
   $("homeView").classList.add("hidden");
   $("chatView").classList.remove("hidden");
   $("chatTitle").textContent = p.name;
-  $("chatSub").textContent = p.route;
+  syncChatHeader(p);
   $("msgs").innerHTML = "";
   for (const rec of p.msgs) appendMsgDom(p, rec);
   renderFriends();
@@ -807,7 +1224,8 @@ function closeChat() {
 }
 
 function deleteMsg(p, rec, rowEl) {
-  if (rec.url) URL.revokeObjectURL(rec.url);
+  if (rec.blob && rec.url) URL.revokeObjectURL(rec.url);
+  if (rec.relayFileId) api("/api/relay/delete", { fileId: rec.relayFileId }).catch(() => {});
   rec.blob = null;
   const idx = p.msgs.indexOf(rec);
   if (idx >= 0) p.msgs.splice(idx, 1);
@@ -821,7 +1239,8 @@ function appendMsgDom(p, rec) {
   row.className = "row " + rec.dir;
   const meta = document.createElement("div");
   meta.className = "meta";
-  meta.textContent = (rec.dir === "in" ? "← " + p.name : (rec.dir === "out" ? "→ 我" : "✕ 错误")) + " · " + rec.time;
+  const viaTag = rec.via ? (" · " + rec.via) : "";
+  meta.textContent = (rec.dir === "in" ? "← " + p.name : (rec.dir === "out" ? "→ 我" : "✕ 错误")) + " · " + rec.time + viaTag;
   row.appendChild(meta);
 
   const bub = document.createElement("div");
@@ -829,21 +1248,32 @@ function appendMsgDom(p, rec) {
   if (rec.kind === "file") {
     const fc = document.createElement("div"); fc.className = "file-card";
     const fn = document.createElement("div"); fn.className = "file-name"; fn.textContent = "📄 " + rec.fileName;
-    const fm = document.createElement("div"); fm.className = "file-meta"; fm.textContent = human(rec.size);
+    const fm = document.createElement("div"); fm.className = "file-meta"; fm.textContent = human(rec.size) + (rec.via === "中转" ? " · 服务器中转" : "");
     fc.appendChild(fn); fc.appendChild(fm);
     if (rec.url && rec.isImg) {
-      const img = document.createElement("img"); img.className = "file-preview"; img.src = rec.url;
+      const img = document.createElement("img"); img.className = "file-preview";
+      img.src = rec.relayFileId ? (rec.url + "&inline=1") : rec.url;
+      img.loading = "lazy";
       fc.appendChild(img);
     }
     if (rec.url) {
       const a = document.createElement("a"); a.className = "dl-btn"; a.href = rec.url; a.download = rec.fileName;
       a.textContent = "保存文件";
-      if (window.AndroidApp && window.AndroidApp.beginSave && rec.blob) {
-        a.onclick = ev => { ev.preventDefault(); saveBlobInAndroid(rec.blob, rec.fileName); };
+      if (window.AndroidApp && window.AndroidApp.beginSave) {
+        if (rec.blob) {
+          a.onclick = ev => { ev.preventDefault(); saveBlobInAndroid(rec.blob, rec.fileName); };
+        } else if (rec.relayFileId) {
+          a.onclick = ev => { ev.preventDefault(); saveUrlInAndroid(rec.url, rec.fileName, rec.size); };
+        }
       }
       fc.appendChild(a);
     }
     const ops = document.createElement("div"); ops.className = "ops";
+    if (rec.url && rec.relayFileId && !(window.AndroidApp && window.AndroidApp.beginSave)) {
+      const alt = document.createElement("span"); alt.className = "op-copy"; alt.textContent = "兼容下载";
+      alt.onclick = () => compatDownload(rec.url, rec.fileName);
+      ops.appendChild(alt);
+    }
     const del = document.createElement("span"); del.className = "op-del"; del.textContent = "删除";
     del.onclick = () => deleteMsg(p, rec, row);
     ops.appendChild(del); fc.appendChild(ops);
@@ -868,10 +1298,14 @@ function appendMsgDom(p, rec) {
 }
 
 // ---------------------------------------------------------------- 事件绑定
+$("preferRelayChk").onchange = e => {
+  localStorage.setItem("lf_prefer_relay", e.target.checked ? "1" : "0");
+};
 $("qrBtn").onclick = () => {
-  const url = location.origin + location.pathname + "#pair=" + me.pin;
+  const modeSuffix = ($("preferRelayChk").checked && me.relayEnabled) ? "&mode=relay" : "";
+  const url = location.origin + location.pathname + "#pair=" + me.pin + modeSuffix;
   drawQrCanvas($("qrCanvas"), url);
-  $("qrHint").textContent = location.origin + location.pathname + "  （已内嵌本机 6 位码）";
+  $("qrHint").textContent = location.origin + location.pathname + (modeSuffix ? "  （扫码自动中转连接）" : "  （已内嵌本机 6 位码）");
   $("qrModal").classList.remove("hidden");
 };
 $("qrCloseBtn").onclick = () => $("qrModal").classList.add("hidden");
@@ -893,30 +1327,36 @@ $("renameBtn").onclick = async () => {
 $("connectBtn").onclick = async () => {
   const pin = $("peerPinInput").value.replace(/\D/g, "");
   if (pin.length !== 6) { toast("请输入完整的 6 位数字验证码"); return; }
+  const preferRelay = !!($("preferRelayChk").checked && me.relayEnabled);
   $("connectBtn").disabled = true; $("connectBtn").textContent = "连接中…";
   try {
-    const r = await api("/api/pair", { pin });
+    const r = await api("/api/pair", { pin, preferRelay });
     if (!r.ok) {
       toast(r.error || "连接失败");
     } else {
       $("peerPinInput").value = "";
-      const p = createPeer(r.connId, r.peerId, r.peerName, true);
+      const p = createPeer(r.connId, r.peerId, r.peerName, true, !!r.preferRelay);
       openChat(p.connId);
-      setTimeout(() => {
-        if (!p.ready && p.pc.connectionState !== "closed") {
-          toast("P2P 握手较慢：请确认两端连在同一 WiFi（iPhone 建议使用 HTTPS 域名）");
-        }
-      }, 8000);
+      if (r.preferRelay) toast("☁️ 已进入服务器中转模式，可直接互传文件");
     }
   } catch (e) { toast("请求失败：" + e.message); }
-  finally { $("connectBtn").disabled = false; $("connectBtn").textContent = "直连加好友"; }
+  finally { $("connectBtn").disabled = false; $("connectBtn").textContent = "连接好友"; }
 };
 $("peerPinInput").addEventListener("keydown", e => { if (e.key === "Enter") $("connectBtn").click(); });
 $("backBtn").onclick = closeChat;
+$("modeBtn").onclick = () => {
+  const p = peers.get(activeConnId);
+  if (!p || p.offline) return;
+  if (p.mode === "relay") switchMode(p, "p2p", true, "正在尝试切换回 P2P 直连…");
+  else switchMode(p, "relay", true, "已切换为服务器中转模式");
+};
 $("clearBtn").onclick = () => {
   const p = peers.get(activeConnId);
   if (!p) return;
-  for (const r of p.msgs) if (r.url) URL.revokeObjectURL(r.url);
+  for (const r of p.msgs) {
+    if (r.blob && r.url) URL.revokeObjectURL(r.url);
+    if (r.relayFileId) api("/api/relay/delete", { fileId: r.relayFileId }).catch(() => {});
+  }
   p.msgs = [];
   $("msgs").innerHTML = "";
   renderFriends();
@@ -925,8 +1365,10 @@ $("clearBtn").onclick = () => {
 $("discBtn").onclick = () => {
   const p = peers.get(activeConnId);
   if (!p) return;
-  for (const r of p.msgs) if (r.url) URL.revokeObjectURL(r.url);
-  try { p.pc.close(); } catch (e) {}
+  if (p.fallbackTimer) { clearTimeout(p.fallbackTimer); p.fallbackTimer = null; }
+  for (const r of p.msgs) if (r.blob && r.url) URL.revokeObjectURL(r.url);
+  try { if (p.pc) p.pc.close(); } catch (e) {}
+  api("/api/relay/close", { connId: p.connId }).catch(() => {});
   peers.delete(p.connId);
   closeChat();
 };
@@ -962,6 +1404,53 @@ boot();
 """
 
 
+def _ascii_fallback_name(fname: str) -> str:
+    """生成纯 ASCII 兜底文件名（保留扩展名），兼容 Android / Meta Quest 下载器。"""
+    base = os.path.basename(fname or "file")
+    stem, ext = os.path.splitext(base)
+    safe_stem = "".join(
+        ch if ("0" <= ch <= "9" or "A" <= ch <= "Z" or "a" <= ch <= "z" or ch in "._-") else "_"
+        for ch in stem
+    ).strip("_")
+    safe_ext = "".join(
+        ch if ("0" <= ch <= "9" or "A" <= ch <= "Z" or "a" <= ch <= "z" or ch == ".") else ""
+        for ch in ext
+    )
+    if not safe_stem:
+        safe_stem = "download"
+    return (safe_stem[:80] + safe_ext[:16]) or "download"
+
+
+def _parse_range_header(range_hdr: str, total_size: int):
+    """解析单段 HTTP Range 头：返回 None（无 Range）、'invalid'（416）或 (start, end) 闭区间。"""
+    if not range_hdr:
+        return None
+    hdr = range_hdr.strip()
+    if not hdr.lower().startswith("bytes="):
+        return None
+    spec = hdr[6:].split(",", 1)[0].strip()
+    if "-" not in spec or total_size <= 0:
+        return "invalid"
+    s_part, e_part = spec.split("-", 1)
+    s_part, e_part = s_part.strip(), e_part.strip()
+    try:
+        if not s_part:
+            suffix = int(e_part)
+            if suffix <= 0:
+                return "invalid"
+            start = max(0, total_size - suffix)
+            end = total_size - 1
+        else:
+            start = int(s_part)
+            end = int(e_part) if e_part else (total_size - 1)
+            if start < 0 or start >= total_size or end < start:
+                return "invalid"
+            end = min(end, total_size - 1)
+        return (start, end)
+    except ValueError:
+        return "invalid"
+
+
 class Peer:
     def __init__(self, cid, secret, pin, name, ip):
         self.id = cid
@@ -973,11 +1462,82 @@ class Peer:
         self.last_seen = time.time()
 
 
+class UploadSession:
+    def __init__(self, upload_id, conn_id, from_id, to_id, name, size, mime, path, fp):
+        self.upload_id = upload_id
+        self.conn_id = conn_id
+        self.from_id = from_id
+        self.to_id = to_id
+        self.name = name
+        self.size = size
+        self.mime = mime
+        self.path = path
+        self.fp = fp
+        self.received = 0
+        self.last_active = time.time()
+        self.io_lock = threading.Lock()
+
+
+class RelayFile:
+    def __init__(self, file_id, conn_id, from_id, to_id, name, size, mime, path, expires_at):
+        self.file_id = file_id
+        self.conn_id = conn_id
+        self.from_id = from_id
+        self.to_id = to_id
+        self.name = name
+        self.size = size
+        self.mime = mime
+        self.path = path
+        self.expires_at = expires_at
+
+
 class SignalingHub:
-    def __init__(self):
+    def __init__(
+        self,
+        relay_enabled=True,
+        max_file_bytes=1024 * 1024 * 1024,
+        max_storage_bytes=4 * 1024 * 1024 * 1024,
+        relay_ttl=1800,
+        chunk_size=RELAY_CHUNK_SIZE,
+    ):
         self.lock = threading.Lock()
         self.peers = {}       # id -> Peer
+        self.pairs = {}       # conn_id -> (id_a, id_b)
+        self.uploads = {}     # upload_id -> UploadSession
+        self.files = {}       # file_id -> RelayFile
         self.fail_state = {}  # ip -> (fails, lock_until)
+        self.relay_enabled = bool(relay_enabled)
+        self.max_file_bytes = max(0, int(max_file_bytes))
+        self.max_storage_bytes = max(0, int(max_storage_bytes))
+        self.relay_ttl = max(60, int(relay_ttl))
+        self.chunk_size = max(256 * 1024, int(chunk_size))
+        self.relay_dir = tempfile.mkdtemp(prefix="lanfast-relay-")
+        atexit.register(self.cleanup_storage)
+
+    def cleanup_storage(self):
+        with self.lock:
+            for u in list(self.uploads.values()):
+                try:
+                    u.fp.close()
+                except OSError:
+                    pass
+            self.uploads.clear()
+            self.files.clear()
+        if self.relay_dir and os.path.isdir(self.relay_dir):
+            shutil.rmtree(self.relay_dir, ignore_errors=True)
+
+    @staticmethod
+    def _safe_unlink(path):
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+    def _storage_used_locked(self):
+        total = sum(f.size for f in self.files.values())
+        total += sum(u.size for u in self.uploads.values())
+        return total
 
     def _gen_pin(self):
         used = {p.pin for p in self.peers.values()}
@@ -1014,20 +1574,46 @@ class SignalingHub:
             return None
 
     def remove(self, cid):
+        unlink_paths = []
         with self.lock:
             p = self.peers.pop(cid, None)
             if p:
                 self._broadcast_lan_count(p.ip)
                 log.info("LEAVE  %s (%s)  online=%d", p.name, p.ip, len(self.peers))
+            # 通知所有已配对好友并清理会话
+            for conn_id, pair in list(self.pairs.items()):
+                if cid in pair:
+                    other_id = pair[1] if pair[0] == cid else pair[0]
+                    other = self.peers.get(other_id)
+                    if other:
+                        other.queue.put({"type": "peer_offline", "connId": conn_id, "fromId": cid})
+                    del self.pairs[conn_id]
+            # 清理该用户未完成的上传
+            for uid, u in list(self.uploads.items()):
+                if u.from_id == cid or u.to_id == cid:
+                    try:
+                        u.fp.close()
+                    except OSError:
+                        pass
+                    unlink_paths.append(u.path)
+                    del self.uploads[uid]
+            # 若接收方已离线，立即释放对应中转缓存文件（发送方离线但接收方仍在线时保留至 TTL 供下载）
+            for fid, rf in list(self.files.items()):
+                if rf.to_id == cid or (rf.to_id not in self.peers):
+                    unlink_paths.append(rf.path)
+                    del self.files[fid]
+        for path in unlink_paths:
+            self._safe_unlink(path)
 
     def refresh_pin(self, p):
         with self.lock:
             p.pin = self._gen_pin()
             return p.pin
 
-    def pair_by_pin(self, initiator: Peer, pin: str):
+    def pair_by_pin(self, initiator: Peer, pin: str, prefer_relay: bool = False):
         now = time.time()
         pin = (pin or "").strip()
+        use_relay = bool(prefer_relay and self.relay_enabled)
         with self.lock:
             fails, lock_until = self.fail_state.get(initiator.ip, (0, 0.0))
             if now < lock_until:
@@ -1047,24 +1633,194 @@ class SignalingHub:
                 return False, {"ok": False, "error": "未找到该 6 位验证码对应的在线网页设备"}
             self.fail_state.pop(initiator.ip, None)
             conn_id = secrets.token_hex(8)
+            self.pairs[conn_id] = (initiator.id, target.id)
             target.queue.put({
                 "type": "incoming_pair", "connId": conn_id,
                 "fromId": initiator.id, "fromName": initiator.name,
+                "preferRelay": use_relay,
             })
-            return True, {"ok": True, "connId": conn_id, "peerId": target.id, "peerName": target.name}
+            return True, {
+                "ok": True, "connId": conn_id, "peerId": target.id, "peerName": target.name,
+                "preferRelay": use_relay,
+            }
+
+    def _verify_pair_locked(self, conn_id: str, sender_id: str, to_id: str):
+        pair = self.pairs.get(conn_id)
+        if not pair or sender_id not in pair or to_id not in pair or sender_id == to_id:
+            return None
+        return self.peers.get(to_id)
 
     def forward_signal(self, sender: Peer, to_id: str, conn_id: str, data: dict):
         with self.lock:
-            target = self.peers.get(to_id)
+            target = self._verify_pair_locked(conn_id, sender.id, to_id)
         if not target:
             return False
         target.queue.put({"type": "signal", "fromId": sender.id, "connId": conn_id, "data": data})
         return True
 
+    def notify_relay_mode(self, sender: Peer, to_id: str, conn_id: str, mode: str):
+        if mode not in ("p2p", "relay"):
+            return False, "无效的传输模式"
+        if mode == "relay" and not self.relay_enabled:
+            return False, "服务端未开启中转模式"
+        with self.lock:
+            target = self._verify_pair_locked(conn_id, sender.id, to_id)
+        if not target:
+            return False, "对方已离线或连接已断开"
+        target.queue.put({"type": "relay_mode", "fromId": sender.id, "connId": conn_id, "mode": mode})
+        return True, ""
+
+    def close_pair(self, sender: Peer, conn_id: str):
+        unlink_paths = []
+        with self.lock:
+            pair = self.pairs.get(conn_id)
+            if pair and sender.id in pair:
+                other_id = pair[1] if pair[0] == sender.id else pair[0]
+                other = self.peers.get(other_id)
+                if other:
+                    other.queue.put({"type": "peer_offline", "connId": conn_id, "fromId": sender.id})
+                del self.pairs[conn_id]
+                for uid, u in list(self.uploads.items()):
+                    if u.conn_id == conn_id:
+                        try:
+                            u.fp.close()
+                        except OSError:
+                            pass
+                        unlink_paths.append(u.path)
+                        del self.uploads[uid]
+                for fid, rf in list(self.files.items()):
+                    if rf.conn_id == conn_id:
+                        unlink_paths.append(rf.path)
+                        del self.files[fid]
+        for path in unlink_paths:
+            self._safe_unlink(path)
+
+    def relay_text(self, sender: Peer, to_id: str, conn_id: str, text: str):
+        if not self.relay_enabled:
+            return False, "服务端未开启中转模式"
+        if len(text) > 2_000_000:
+            return False, "文字内容过长"
+        with self.lock:
+            target = self._verify_pair_locked(conn_id, sender.id, to_id)
+        if not target:
+            return False, "对方已离线或连接已断开"
+        target.queue.put({"type": "relay_text", "fromId": sender.id, "connId": conn_id, "text": text})
+        return True, ""
+
+    def relay_upload_init(self, sender: Peer, to_id: str, conn_id: str, name: str, size: int, mime: str):
+        if not self.relay_enabled:
+            return False, {"ok": False, "error": "服务端未开启中转模式"}
+        if size < 0:
+            return False, {"ok": False, "error": "无效的文件大小"}
+        if self.max_file_bytes > 0 and size > self.max_file_bytes:
+            mb = self.max_file_bytes // (1024 * 1024)
+            return False, {"ok": False, "error": f"单文件超过服务器中转上限（最大 {mb} MB）"}
+        base_name = os.path.basename((name or "file").replace("\\", "/"))[:200] or "file"
+        safe_mime = (mime or "application/octet-stream")[:128]
+        with self.lock:
+            target = self._verify_pair_locked(conn_id, sender.id, to_id)
+            if not target:
+                return False, {"ok": False, "error": "对方已离线或连接已断开"}
+            if self.max_storage_bytes > 0 and (self._storage_used_locked() + size) > self.max_storage_bytes:
+                return False, {"ok": False, "error": "服务器临时中转缓存已满，请稍后再试"}
+            upload_id = secrets.token_hex(12)
+            path = os.path.join(self.relay_dir, f"up_{upload_id}.part")
+            fp = open(path, "wb")
+            sess = UploadSession(upload_id, conn_id, sender.id, to_id, base_name, size, safe_mime, path, fp)
+            self.uploads[upload_id] = sess
+        return True, {"ok": True, "uploadId": upload_id, "chunkSize": self.chunk_size}
+
+    def get_upload(self, sender: Peer, upload_id: str):
+        with self.lock:
+            u = self.uploads.get(upload_id)
+            if u and u.from_id == sender.id:
+                return u
+            return None
+
+    def relay_upload_finish(self, sender: Peer, upload_id: str):
+        with self.lock:
+            u = self.uploads.get(upload_id)
+            if not u or u.from_id != sender.id:
+                return False, {"ok": False, "error": "上传会话不存在或已过期"}
+            if u.received != u.size:
+                return False, {"ok": False, "error": f"文件大小不一致（已收 {u.received} / 期望 {u.size}）"}
+            del self.uploads[upload_id]
+        with u.io_lock:
+            try:
+                u.fp.flush()
+                u.fp.close()
+            except OSError:
+                self._safe_unlink(u.path)
+                return False, {"ok": False, "error": "服务器保存临时文件失败"}
+        file_id = secrets.token_hex(12)
+        final_path = os.path.join(self.relay_dir, f"rf_{file_id}.bin")
+        try:
+            os.replace(u.path, final_path)
+        except OSError:
+            self._safe_unlink(u.path)
+            return False, {"ok": False, "error": "服务器整理临时文件失败"}
+        ext = os.path.splitext(u.name)[1].lower()
+        is_img = u.mime.lower().startswith("image/") or ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+        rf = RelayFile(
+            file_id, u.conn_id, u.from_id, u.to_id,
+            u.name, u.size, u.mime, final_path, time.time() + self.relay_ttl,
+        )
+        with self.lock:
+            target = self._verify_pair_locked(u.conn_id, u.from_id, u.to_id)
+            if not target:
+                self._safe_unlink(final_path)
+                return False, {"ok": False, "error": "对方已离线，取消中转"}
+            self.files[file_id] = rf
+            target.queue.put({
+                "type": "relay_file", "connId": u.conn_id, "fromId": u.from_id,
+                "fileId": file_id, "fileName": u.name, "size": u.size,
+                "mime": u.mime, "isImage": is_img, "ttl": self.relay_ttl,
+            })
+        log.info("RELAY  %s -> %s  %s (%d B)", sender.name, target.name, u.name, u.size)
+        return True, {"ok": True, "fileId": file_id}
+
+    def relay_upload_abort(self, sender: Peer, upload_id: str):
+        with self.lock:
+            u = self.uploads.get(upload_id)
+            if not u or u.from_id != sender.id:
+                return
+            del self.uploads[upload_id]
+        with u.io_lock:
+            try:
+                u.fp.close()
+            except OSError:
+                pass
+        self._safe_unlink(u.path)
+
+    def get_relay_file(self, requester: Peer, file_id: str):
+        now = time.time()
+        with self.lock:
+            rf = self.files.get(file_id)
+            if not rf:
+                return None
+            if requester.id not in (rf.from_id, rf.to_id):
+                return None
+            if now > rf.expires_at or not os.path.isfile(rf.path):
+                self.files.pop(file_id, None)
+                self._safe_unlink(rf.path)
+                return None
+            return rf
+
+    def delete_relay_file(self, requester: Peer, file_id: str):
+        path = None
+        with self.lock:
+            rf = self.files.get(file_id)
+            if rf and requester.id in (rf.from_id, rf.to_id):
+                path = rf.path
+                del self.files[file_id]
+        if path:
+            self._safe_unlink(path)
+
     def reap_loop(self):
         while True:
             time.sleep(20)
             now = time.time()
+            unlink_paths = []
             with self.lock:
                 dead = [cid for cid, p in self.peers.items() if now - p.last_seen > CLIENT_TIMEOUT]
                 ips = set()
@@ -1073,6 +1829,27 @@ class SignalingHub:
                     del self.peers[cid]
                 for ip in ips:
                     self._broadcast_lan_count(ip)
+                for conn_id, pair in list(self.pairs.items()):
+                    if pair[0] not in self.peers or pair[1] not in self.peers:
+                        for alive_id in pair:
+                            other = self.peers.get(alive_id)
+                            if other:
+                                other.queue.put({"type": "peer_offline", "connId": conn_id})
+                        del self.pairs[conn_id]
+                for uid, u in list(self.uploads.items()):
+                    if (now - u.last_active > UPLOAD_IDLE_TIMEOUT) or (u.from_id not in self.peers):
+                        try:
+                            u.fp.close()
+                        except OSError:
+                            pass
+                        unlink_paths.append(u.path)
+                        del self.uploads[uid]
+                for fid, rf in list(self.files.items()):
+                    if now > rf.expires_at or (rf.to_id not in self.peers):
+                        unlink_paths.append(rf.path)
+                        del self.files[fid]
+            for path in unlink_paths:
+                self._safe_unlink(path)
 
 
 def make_handler(hub: SignalingHub):
@@ -1099,12 +1876,100 @@ def make_handler(hub: SignalingHub):
 
         def _read_json(self):
             cl = int(self.headers.get("Content-Length", "0"))
-            if cl <= 0 or cl > 256 * 1024:
+            if cl <= 0 or cl > 3 * 1024 * 1024:
                 return {}
             return json.loads(self.rfile.read(cl).decode("utf-8"))
 
+        def _serve_relay_download(self, parsed_path, qs, head_only=False):
+            cid = (qs.get("id") or [""])[0]
+            sec = (qs.get("secret") or [""])[0]
+            p = hub.auth(cid, sec)
+            if not p:
+                self.send_error(403, "Forbidden")
+                return
+            raw_tail = parsed_path[len("/api/relay/download/"):]
+            fid = unquote(raw_tail.split("/", 1)[0])
+            rf = hub.get_relay_file(p, fid)
+            if not rf:
+                self.send_error(404, "File not found or expired")
+                return
+            try:
+                size = os.path.getsize(rf.path)
+            except OSError:
+                self.send_error(404, "File not found")
+                return
+            fname = os.path.basename(rf.name)
+            ascii_name = _ascii_fallback_name(fname)
+            inline = (qs.get("inline") or ["0"])[0] == "1"
+            mime = rf.mime or mimetypes.guess_type(fname)[0] or "application/octet-stream"
+            disp = "inline" if inline else "attachment"
+            rng = _parse_range_header(self.headers.get("Range", ""), size)
+            if rng == "invalid":
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.end_headers()
+                return
+            if rng is not None:
+                start, end = rng
+                length = end - start + 1
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            else:
+                start, length = 0, size
+                self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", f'"{rf.file_id}"')
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Disposition",
+                f'{disp}; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(fname)}',
+            )
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            if head_only or length <= 0:
+                return
+            try:
+                with open(rf.path, "rb") as f:
+                    if start > 0:
+                        f.seek(start)
+                    rem = length
+                    while rem > 0:
+                        chunk = f.read(min(RELAY_IO_CHUNK, rem))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        rem -= len(chunk)
+                        p.last_seen = time.time()
+                self.wfile.flush()
+            except OSError:
+                pass
+
+        def do_HEAD(self):
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            if parsed.path.startswith("/api/relay/download/"):
+                self._serve_relay_download(parsed.path, qs, head_only=True)
+                return
+            if parsed.path in ("/", "/index.html"):
+                body = HTML_PAGE.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            self.send_error(404)
+
         def do_GET(self):
             parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
             if parsed.path in ("/", "/index.html"):
                 body = HTML_PAGE.encode("utf-8")
                 self.send_response(200)
@@ -1116,7 +1981,6 @@ def make_handler(hub: SignalingHub):
                 return
 
             if parsed.path == "/api/events":
-                qs = parse_qs(parsed.query)
                 cid = (qs.get("id") or [""])[0]
                 sec = (qs.get("secret") or [""])[0]
                 p = hub.auth(cid, sec)
@@ -1148,10 +2012,62 @@ def make_handler(hub: SignalingHub):
                     hub.remove(cid)
                 return
 
+            if parsed.path.startswith("/api/relay/download/"):
+                self._serve_relay_download(parsed.path, qs, head_only=False)
+                return
+
             self.send_error(404)
 
         def do_POST(self):
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            # 流式分片上传接口（原始二进制请求体，避免 JSON/Base64 膨胀）
+            if path == "/api/relay/upload/chunk":
+                qs = parse_qs(parsed.query)
+                cid = self.headers.get("X-Peer-Id", "") or (qs.get("id") or [""])[0]
+                sec = self.headers.get("X-Peer-Secret", "") or (qs.get("secret") or [""])[0]
+                upload_id = self.headers.get("X-Upload-Id", "") or (qs.get("uploadId") or [""])[0]
+                p = hub.auth(cid, sec)
+                if not p:
+                    self._send_json({"ok": False, "error": "会话已过期，请刷新页面"}, 401)
+                    return
+                u = hub.get_upload(p, upload_id)
+                if not u:
+                    self._send_json({"ok": False, "error": "上传会话不存在或已取消"}, 404)
+                    return
+                try:
+                    cl = int(self.headers.get("Content-Length", "-1"))
+                    offset = int(self.headers.get("X-Offset", "") or (qs.get("offset") or ["-1"])[0])
+                except ValueError:
+                    self._send_json({"ok": False, "error": "参数格式错误"}, 400)
+                    return
+                if cl < 0 or cl > hub.chunk_size + 1024:
+                    self._send_json({"ok": False, "error": "分片大小超出限制"}, 400)
+                    return
+                with u.io_lock:
+                    if offset != u.received or u.received + cl > u.size:
+                        self._send_json({"ok": False, "error": "分片偏移校验失败"}, 409)
+                        return
+                    rem = cl
+                    try:
+                        while rem > 0:
+                            buf = self.rfile.read(min(RELAY_IO_CHUNK, rem))
+                            if not buf:
+                                raise ConnectionError("上传连接中断")
+                            u.fp.write(buf)
+                            rem -= len(buf)
+                            u.received += len(buf)
+                            now = time.time()
+                            u.last_active = now
+                            p.last_seen = now
+                    except (OSError, ConnectionError) as e:
+                        self._send_json({"ok": False, "error": str(e)}, 500)
+                        return
+                    got = u.received
+                self._send_json({"ok": True, "received": got})
+                return
+
             try:
                 body = self._read_json()
             except ValueError:
@@ -1160,7 +2076,13 @@ def make_handler(hub: SignalingHub):
 
             if path == "/api/register":
                 p, lan_cnt = hub.register(str(body.get("name", "")), self._client_ip())
-                self._send_json({"ok": True, "id": p.id, "secret": p.secret, "pin": p.pin, "lanOnline": lan_cnt})
+                self._send_json({
+                    "ok": True, "id": p.id, "secret": p.secret, "pin": p.pin, "lanOnline": lan_cnt,
+                    "relayEnabled": hub.relay_enabled,
+                    "maxFileMb": (hub.max_file_bytes // (1024 * 1024)) if hub.max_file_bytes > 0 else 0,
+                    "relayChunkSize": hub.chunk_size,
+                    "relayTtl": hub.relay_ttl,
+                })
                 return
 
             p = hub.auth(body.get("id", ""), body.get("secret", ""))
@@ -1174,11 +2096,39 @@ def make_handler(hub: SignalingHub):
                 p.name = str(body.get("name", p.name))[:32]
                 self._send_json({"ok": True})
             elif path == "/api/pair":
-                ok, res = hub.pair_by_pin(p, str(body.get("pin", "")))
+                ok, res = hub.pair_by_pin(p, str(body.get("pin", "")), bool(body.get("preferRelay", False)))
                 self._send_json(res, 200 if ok else 404)
             elif path == "/api/signal":
                 ok = hub.forward_signal(p, str(body.get("to", "")), str(body.get("connId", "")), body.get("data") or {})
                 self._send_json({"ok": ok})
+            elif path == "/api/relay/mode":
+                ok, err = hub.notify_relay_mode(p, str(body.get("to", "")), str(body.get("connId", "")), str(body.get("mode", "")))
+                self._send_json({"ok": ok, "error": err} if not ok else {"ok": True}, 200 if ok else 400)
+            elif path == "/api/relay/close":
+                hub.close_pair(p, str(body.get("connId", "")))
+                self._send_json({"ok": True})
+            elif path == "/api/relay/text":
+                ok, err = hub.relay_text(p, str(body.get("to", "")), str(body.get("connId", "")), str(body.get("text", "")))
+                self._send_json({"ok": ok, "error": err} if not ok else {"ok": True}, 200 if ok else 400)
+            elif path == "/api/relay/upload/init":
+                try:
+                    sz = int(body.get("size", -1))
+                except (TypeError, ValueError):
+                    sz = -1
+                ok, res = hub.relay_upload_init(
+                    p, str(body.get("to", "")), str(body.get("connId", "")),
+                    str(body.get("name", "file")), sz, str(body.get("mime", "application/octet-stream")),
+                )
+                self._send_json(res, 200 if ok else 400)
+            elif path == "/api/relay/upload/finish":
+                ok, res = hub.relay_upload_finish(p, str(body.get("uploadId", "")))
+                self._send_json(res, 200 if ok else 400)
+            elif path == "/api/relay/upload/abort":
+                hub.relay_upload_abort(p, str(body.get("uploadId", "")))
+                self._send_json({"ok": True})
+            elif path == "/api/relay/delete":
+                hub.delete_relay_file(p, str(body.get("fileId", "")))
+                self._send_json({"ok": True})
             else:
                 self.send_error(404)
 
@@ -1186,14 +2136,23 @@ def make_handler(hub: SignalingHub):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="LanFast 纯网页 WebRTC P2P 信令服务")
+    ap = argparse.ArgumentParser(description="LanFast 公网快传服务（WebRTC P2P 直连 + 跨网服务器中转）")
     ap.add_argument("--host", default="0.0.0.0", help="监听地址（默认 0.0.0.0）")
     ap.add_argument("--port", type=int, default=53534, help="监听端口（默认 53534）")
     ap.add_argument("--cert", default="", help="可选 HTTPS 证书文件路径（PEM）")
     ap.add_argument("--key", default="", help="可选 HTTPS 私钥文件路径（PEM）")
+    ap.add_argument("--no-relay", action="store_true", help="禁用跨网服务器中转，仅做 WebRTC 信令")
+    ap.add_argument("--max-file-mb", type=int, default=1024, help="中转单文件大小上限 MB（默认 1024，0 表示不限）")
+    ap.add_argument("--max-storage-mb", type=int, default=4096, help="中转临时缓存总上限 MB（默认 4096，0 表示不限）")
+    ap.add_argument("--relay-ttl", type=int, default=1800, help="中转文件临时保留时间（秒，默认 1800）")
     args = ap.parse_args()
 
-    hub = SignalingHub()
+    hub = SignalingHub(
+        relay_enabled=not args.no_relay,
+        max_file_bytes=max(0, args.max_file_mb) * 1024 * 1024,
+        max_storage_bytes=max(0, args.max_storage_mb) * 1024 * 1024,
+        relay_ttl=args.relay_ttl,
+    )
     threading.Thread(target=hub.reap_loop, daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(hub))
     srv.daemon_threads = True
@@ -1203,11 +2162,17 @@ def main():
         ctx.load_cert_chain(args.cert, args.key)
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
         scheme = "https"
-    log.info("LanFast WebRTC P2P 网页服务已启动：%s://%s:%d", scheme, args.host, args.port)
+    relay_info = (
+        f"已开启（单文件上限 {args.max_file_mb}MB，总缓存 {args.max_storage_mb}MB，TTL {args.relay_ttl}s）"
+        if hub.relay_enabled else "已禁用（纯 WebRTC 信令）"
+    )
+    log.info("LanFast 公网快传服务已启动：%s://%s:%d  |  跨网中转：%s", scheme, args.host, args.port, relay_info)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         log.info("服务已停止")
+    finally:
+        hub.cleanup_storage()
 
 
 if __name__ == "__main__":

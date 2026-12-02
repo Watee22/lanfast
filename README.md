@@ -8,9 +8,10 @@
   - 加好友握手采用 **RFC 9382 SPAKE2-P256**（口令认证密钥交换），**6 位验证码与会话令牌全程不明文上网，且彻底杜绝主动中间人离线穷举 6 位码**；
   - 对话顶栏自动展示 **4 位 Emoji 安全核对码（SAS）**（如 `🐻🐢🍪🍑`），两端核对一致即可数学保证零中间人；
   - 所有文字、文件名、令牌和文件数据均按 **AES-256-GCM** 分块加密传输；公网中转服只按加盐哈希 `pin_tag` 路由且支持原生 TLS。
-- **纯网页 WebRTC 内网 P2P 版（零客户端安装，两台 iPhone 直接互联）**：
-  - 部署单文件 [server/web_p2p.py](server/web_p2p.py)（纯 Python 标准库，零依赖），**任意两台设备（两台 iPhone / iPad / Mac / 安卓 / 电脑）打开同一个网页、输入对方 6 位验证码即可建立 WebRTC P2P 直连**；
-  - 服务端只负责约 5 KB 握手牵线，后续所有文字与大文件在局域网内浏览器间直接 **DTLS 端到端加密点对点传输（0 服务器大文件流量）**。
+- **公网网页快传版（WebRTC P2P 直连 + 跨网服务器中转，零客户端安装）**：
+  - 部署单文件 [server/web_p2p.py](server/web_p2p.py)（纯 Python 标准库，零依赖），**任意两台设备（iPhone / 安卓 / Meta Quest / Mac / Windows）打开同一个网页、输入对方 6 位验证码即可互联**；
+  - 同局域网优先走 **WebRTC DataChannel（DTLS 端到端加密，0 服务器大文件流量）**；
+  - 脱离局域网（4G/5G、异地跨网、对称型 NAT）时支持**自动降级或一键切换「服务器中转模式」**，走 4 MB 分片流式上传与支持 `Range` 断点续传的流式下载，临时缓存到期或断线自动清理。
 - **双模式零依赖二维码（一扫即连）**：
   - Windows 端与 Android 端均内置零依赖 ISO/IEC 18004 二维码生成器，提供两张独立二维码：**「局域网/热点直连码」**（通过 URL `#pin=` 本地读取自动完成 SPAKE2 零明文登录，不经网络发送 PIN）与 **「P2P 信令服务码」**（提前保存你的 `web_p2p.py` 地址永久记忆，随时一键展示）；
   - `server/web_p2p.py` 网页内同样自带 **「扫码直连」** 二维码（`#pair=`），两台 iPhone / 安卓相机互扫即刻触发 WebRTC 内网 P2P 直连。
@@ -74,23 +75,30 @@ python3 server/relay_server.py --host 0.0.0.0 --port 53532 --key 你的自定义
 ```
 两端填入服务器地址与密钥即可跨网按 6 位码加好友；中转服务器既看不到明文 6 位码，也无法解密隧道内的 SPAKE2 + AES-256-GCM 密文。
 
-### 6. 纯网页 WebRTC 内网 P2P 版部署（无需安装任何 App，支持两台 iPhone 直接互联）
+### 6. 公网网页快传版部署（WebRTC P2P 直连 + 跨网服务器中转）
 
-在你的公网服务器上运行（仅需 Python 3.8+，零依赖，内存占用几 MB）：
+在你的公网服务器上运行（仅需 Python 3.8+，零依赖）：
 
 ```bash
+# 默认同时开启 WebRTC P2P + 跨网服务器中转（单文件上限 1024 MB，总缓存 4096 MB，30 分钟自动清理）
 nohup python3 server/web_p2p.py --host 0.0.0.0 --port 53534 > web_p2p.log 2>&1 &
+
+# 自定义中转配额（--max-file-mb 0 表示不限制单文件大小；--no-relay 可仅保留纯 P2P 信令）
+python3 server/web_p2p.py --host 0.0.0.0 --port 53534 --max-file-mb 2048 --max-storage-mb 8192 --relay-ttl 1800
 ```
 
-> **iPhone Safari 强烈建议开启 HTTPS**（否则 iOS Safari 可能限制 WebRTC 内网候选采集）。如果你有域名，用 **Caddy** 写 3 行 `Caddyfile` 即可自动免费签发 HTTPS 证书：
+> **iPhone Safari 强烈建议开启 HTTPS**（否则 iOS Safari 可能限制 WebRTC 内网候选采集；中转模式仍可正常使用）。如果你有域名，用 **Caddy** 写 3 行 `Caddyfile` 即可自动免费签发 HTTPS 证书：
 > ```caddy
 > your-domain.com {
 >     reverse_proxy 127.0.0.1:53534
 > }
 > ```
+> 若使用 **Nginx** 反代，建议设置 `client_max_body_size 16m;`（单次分片为 4 MB）和 `proxy_buffering off;`。
 > 或已有证书时直接传参启动：
 > ```bash
 > python3 server/web_p2p.py --host 0.0.0.0 --port 443 --cert fullchain.pem --key privkey.pem
 > ```
 
-部署后，任意两台处于同一局域网（甚至跨网）的 iPhone / 安卓 / Mac / Windows 只要打开浏览器访问 `https://your-domain.com`，互相输入页面顶部的 **6 位验证码** 即可建立多好友独立对话窗口，直接走 **WebRTC 内网 P2P 端到端加密直连**（不消耗服务器文件流量）。
+部署后，任意两台 iPhone / 安卓 / Meta Quest / Mac / Windows 打开 `https://your-domain.com`，互相输入 **6 位验证码**（或扫码）即可建立独立对话窗口：
+- **同局域网**：默认走 **WebRTC P2P 直连**（0 服务器流量、内网满速）；
+- **脱离局域网（跨网/5G/异地）**：连接前勾选 **「脱离局域网：直接走服务器中转」**，或在对话顶栏点击 **「切中转」**（P2P 6 秒未通也会自动降级中转），即可直接通过服务器流式互传文字与大文件。
